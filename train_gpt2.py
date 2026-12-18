@@ -3,6 +3,7 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 import inspect
+import tiktoken
 
 
 @dataclass
@@ -25,13 +26,14 @@ class CausalSelfAttention(nn.Module):
         self.n_embd = config.n_embd
         self.register_buffer("cache_k", None, persistent=False)
         self.register_buffer("cache_v", None, persistent=False)
+        self.use_cache = True
 
     def forward(self, x):
         B, T, C = x.shape
         qkv = self.c_attn(x)
         q, k, v = qkv.split(self.n_embd, dim=2)
         is_causal = True
-        if self.cache_k is not None and self.cache_v is not None:
+        if self.use_cache and self.cache_k is not None and self.cache_v is not None:
             self.cache_k = torch.cat([self.cache_k, k], dim=1)
             self.cache_v = torch.cat([self.cache_v, v], dim=1)
             is_causal = False
@@ -113,6 +115,14 @@ class GPT(nn.Module):
                 module.cache_k, module.cache_v = None, None
 
         self.apply(_reset)
+
+    def use_kv_cache(self, use_cache):
+        # apply() calls the inner function on every submodule at every depth
+        def _use_cache(module):
+            if isinstance(module, CausalSelfAttention):
+                module.use_cache = use_cache
+
+        self.apply(_use_cache)
 
     def forward(self, idx, tokens=None, targets=None):
         B, T = idx.size()
@@ -231,7 +241,47 @@ class GPT(nn.Module):
 # -----------------------------------------------------------------------------
 # inference: sample from the pretrained GPT-2 (124M)
 
-import tiktoken
+
+def generate(use_cache=True):
+    # encode the prompt and replicate it once per sequence we want to sample
+    enc = tiktoken.get_encoding("gpt2")
+    tokens = enc.encode("Hi, I am a language model,")
+    tokens = torch.tensor(tokens, dtype=torch.long)  # (T,)
+    tokens = tokens.unsqueeze(0).repeat(num_return_sequences, 1)  # (B, T)
+    x = tokens.to(device)
+
+    torch.manual_seed(42)
+    if device == "cuda":
+        torch.cuda.manual_seed(42)
+
+    model.reset_cache()  # new prompt -> start with empty caches
+    model.use_kv_cache(use_cache)
+    prompt_length = x.shape[1]
+    total_tokens = prompt_length
+    # generate: x is (B, T), append one token per step until T == max_length
+
+    while x.size(1) < max_length:
+        with torch.no_grad():
+            if not use_cache or x.size(1) == prompt_length:
+                logits, _ = model(x, total_tokens)  # (B, T, vocab_size)
+            else:
+                logits, _ = model(x[:, -1:], total_tokens)  # (B, T, vocab_size)
+            # only the logits at the last position matter for the next token
+            logits = logits[:, -1, :]  # (B, vocab_size)
+            probs = F.softmax(logits, dim=-1)
+            # top-k sampling with k=50 (the HF pipeline default)
+            topk_probs, topk_indices = torch.topk(probs, 50, dim=-1)  # (B, 50)
+            ix = torch.multinomial(topk_probs, 1)  # (B, 1)
+            xcol = torch.gather(topk_indices, -1, ix)  # (B, 1)
+            x = torch.cat((x, xcol), dim=1)
+            total_tokens += 1
+
+    # decode and print each generated sequence
+    for i in range(num_return_sequences):
+        tokens = x[i, :max_length].tolist()
+        decoded = enc.decode(tokens)
+        print(">", decoded)
+
 
 device = "cpu"
 if torch.cuda.is_available():
@@ -242,45 +292,11 @@ print(f"using device: {device}")
 
 num_return_sequences = 5
 max_length = 30
-
 model = GPT.from_pretrained("gpt2")
 model.eval()
 model.to(device)
 
-# encode the prompt and replicate it once per sequence we want to sample
-enc = tiktoken.get_encoding("gpt2")
-tokens = enc.encode("Hi, I am a language model,")
-tokens = torch.tensor(tokens, dtype=torch.long)  # (T,)
-tokens = tokens.unsqueeze(0).repeat(num_return_sequences, 1)  # (B, T)
-x = tokens.to(device)
-
-torch.manual_seed(42)
-if device == "cuda":
-    torch.cuda.manual_seed(42)
-
-model.reset_cache()  # new prompt -> start with empty caches
-prompt_length = x.shape[1]
-total_tokens = prompt_length
-# generate: x is (B, T), append one token per step until T == max_length
-
-while x.size(1) < max_length:
-    with torch.no_grad():
-        if x.size(1) == prompt_length:
-            logits, _ = model(x, total_tokens)  # (B, T, vocab_size)
-        else:
-            logits, _ = model(x[:, -1:], total_tokens)  # (B, T, vocab_size)
-        # only the logits at the last position matter for the next token
-        logits = logits[:, -1, :]  # (B, vocab_size)
-        probs = F.softmax(logits, dim=-1)
-        # top-k sampling with k=50 (the HF pipeline default)
-        topk_probs, topk_indices = torch.topk(probs, 50, dim=-1)  # (B, 50)
-        ix = torch.multinomial(topk_probs, 1)  # (B, 1)
-        xcol = torch.gather(topk_indices, -1, ix)  # (B, 1)
-        x = torch.cat((x, xcol), dim=1)
-        total_tokens += 1
-
-# decode and print each generated sequence
-for i in range(num_return_sequences):
-    tokens = x[i, :max_length].tolist()
-    decoded = enc.decode(tokens)
-    print(">", decoded)
+print("Generating with KV Caching")
+generate()
+print("Generating without KV Caching")
+generate(use_cache=False)
