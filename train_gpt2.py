@@ -4,6 +4,7 @@ import torch.nn as nn
 from torch.nn import functional as F
 import inspect
 import tiktoken
+import torch.utils.benchmark as benchmark
 
 
 @dataclass
@@ -296,7 +297,19 @@ model = GPT.from_pretrained("gpt2")
 model.eval()
 model.to(device)
 
-print("Generating with KV Caching")
-generate()
-print("Generating without KV Caching")
-generate(use_cache=False)
+t0 = benchmark.Timer(
+    stmt="generate()",
+    setup="from __main__ import generate",
+    label="generate",
+    description="with KV cache",
+)
+t1 = benchmark.Timer(
+    stmt="generate(use_cache=False)",
+    setup="from __main__ import generate",
+    label="generate",
+    description="without KV cache",
+)
+
+results = [t0.timeit(5), t1.timeit(5)]
+comparison = benchmark.Compare(results)
+comparison.print()
