@@ -1,4 +1,4 @@
-# Python-generated files
+# Python
 __pycache__/
 *.py[oc]
 build/
@@ -9,9 +9,7 @@ wheels/
 # Virtual environments
 .venv
 
-# Other project files
-.python-version
-README.md
-main.py
-pyproject.toml
-uv.lock
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
